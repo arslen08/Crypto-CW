@@ -7,6 +7,134 @@ public static class CipherContext
 {
     private const int BufferSize = 64 * 1024;
 
+    public static async Task EncryptAsync(
+        Stream input,
+        Stream output,
+        CipherOptions options,
+        ReadOnlyMemory<byte> key,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateStreams(input, output);
+
+        ValidateSeekableInput(input);
+
+        ArgumentNullException.ThrowIfNull(options);
+
+        options.ValidateKey(key.Span);
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        long originalLength =
+            input.Length - input.Position;
+
+        long ciphertextLength =
+            GetCiphertextLength(originalLength, options);
+
+        if (ciphertextLength >
+            long.MaxValue - EncryptedFileHeader.Size)
+        {
+            throw new ArgumentException(
+                "Слишком большой размер файла.",
+                nameof(input));
+        }
+
+        byte[] iv = options.Mode == CipherMode.ECB
+            ? Array.Empty<byte>()
+            : RandomNumberGenerator.GetBytes(
+                EncryptedFileHeader.IvSize);
+
+        if (options.Mode == CipherMode.CTR)
+        {
+            iv[0] &= 0x7F;
+        }
+
+        var header = new EncryptedFileHeader(
+            options,
+            originalLength,
+            iv);
+
+        byte[] headerBytes = header.Serialize();
+
+        await output.WriteAsync(
+            headerBytes.AsMemory(),
+            cancellationToken);
+
+        await EncryptPayloadAsync(
+            input,
+            output,
+            options,
+            key,
+            iv,
+            originalLength,
+            cancellationToken);
+
+        if (input.Position != input.Length)
+        {
+            throw new IOException(
+                "Размер исходных данных изменился " +
+                "во время шифрования.");
+        }
+    }
+
+    public static async Task DecryptAsync(
+        Stream input,
+        Stream output,
+        ReadOnlyMemory<byte> key,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateStreams(input, output);
+
+        ValidateSeekableInput(input);
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        EncryptedFileHeader header =
+            await ReadHeaderAsync(
+                input,
+                cancellationToken);
+
+        header.Options.ValidateKey(key.Span);
+
+        await DecryptPayloadAsync(
+            input,
+            output,
+            header.Options,
+            key,
+            header.Iv,
+            header.OriginalLength,
+            cancellationToken);
+
+        if (input.Position != input.Length)
+        {
+            throw new InvalidDataException(
+                "Некорректный размер зашифрованного файла.");
+        }
+    }
+
+    public static async Task<CipherOptions> ReadOptionsAsync(
+        Stream input,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+
+        ValidateSeekableInput(input);
+
+        long originalPosition = input.Position;
+
+        try
+        {
+            EncryptedFileHeader header =
+                await ReadHeaderAsync(
+                    input,
+                    cancellationToken);
+
+            return header.Options;
+        }
+        finally
+        {
+            input.Position = originalPosition;
+        }
+    }
 
     internal static long GetCiphertextLength(
         long originalLength,
@@ -286,6 +414,51 @@ public static class CipherContext
     }
 
 
+    private static async Task<EncryptedFileHeader> ReadHeaderAsync(
+        Stream input,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        long availableLength =
+            input.Length - input.Position;
+
+        if (availableLength < EncryptedFileHeader.Size)
+        {
+            throw new InvalidDataException(
+                "Файл не содержит полного заголовка.");
+        }
+
+        byte[] headerBytes =
+            new byte[EncryptedFileHeader.Size];
+
+        await input.ReadExactlyAsync(
+            headerBytes.AsMemory(),
+            cancellationToken);
+
+        EncryptedFileHeader header =
+            EncryptedFileHeader.Parse(headerBytes);
+
+        long expectedCiphertextLength =
+            GetCiphertextLength(
+                header.OriginalLength,
+                header.Options);
+
+        long actualCiphertextLength =
+            input.Length - input.Position;
+
+        if (actualCiphertextLength !=
+            expectedCiphertextLength)
+        {
+            throw new InvalidDataException(
+                "Размер шифртекста не соответствует " +
+                "параметрам заголовка.");
+        }
+
+        return header;
+    }
+
+
     private static long CalculateCiphertextLength(
         long originalLength,
         int blockSize,
@@ -341,6 +514,32 @@ public static class CipherContext
             throw new ArgumentException(
                 "Входной и выходной потоки " +
                 "должны быть различными.");
+        }
+    }
+
+    private static void ValidateSeekableInput(
+        Stream input)
+    {
+        if (!input.CanRead)
+        {
+            throw new ArgumentException(
+                "Входной поток недоступен для чтения.",
+                nameof(input));
+        }
+
+        if (!input.CanSeek)
+        {
+            throw new ArgumentException(
+                "Входной поток должен поддерживать " +
+                "позиционирование.",
+                nameof(input));
+        }
+
+        if (input.Position > input.Length)
+        {
+            throw new ArgumentException(
+                "Некорректная позиция входного потока.",
+                nameof(input));
         }
     }
 }
