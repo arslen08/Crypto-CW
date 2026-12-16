@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.EntityFrameworkCore;
 using Server.Authentication;
 using Server.Data;
+using Server.Storage;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -27,6 +28,15 @@ builder.Services
         _ => { });
 
 builder.Services.AddAuthorization();
+
+string storageRoot = Path.GetFullPath(
+    builder.Configuration["Storage:RootPath"] ?? "../Storage",
+    builder.Environment.ContentRootPath);
+
+builder.Services.AddSingleton<IFileStorage>(provider =>
+    new LocalFileStorage(
+        storageRoot,
+        provider.GetRequiredService<ILogger<LocalFileStorage>>()));
 
 builder.Services.AddRateLimiter(options =>
 {

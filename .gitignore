@@ -486,3 +486,6 @@ $RECYCLE.BIN/
 /Server/crypto.db-shm
 /Server/crypto.db-wal
 /Server/crypto.db-journal
+
+# Uploaded encrypted files
+/Storage/
