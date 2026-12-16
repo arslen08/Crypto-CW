@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Server.Authentication;
 using Shared.Authentication;
+using Shared.Common;
 
 namespace Server.Controllers;
 
