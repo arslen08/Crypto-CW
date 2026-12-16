@@ -28,7 +28,7 @@ using var handler = new HttpClientHandler
 using var httpClient = new HttpClient(handler)
 {
     BaseAddress = serverUri,
-    Timeout = TimeSpan.FromSeconds(30)
+    Timeout = System.Threading.Timeout.InfiniteTimeSpan
 };
 
 using var cancellation = new CancellationTokenSource();
