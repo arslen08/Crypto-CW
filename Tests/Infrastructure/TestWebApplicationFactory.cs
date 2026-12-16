@@ -6,8 +6,10 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 using Server.Controllers;
 using Server.Data;
+using Server.Storage;
 
 namespace Tests.Infrastructure;
 
@@ -44,6 +46,24 @@ public sealed class TestWebApplicationFactory
 
                 options.UseSqlite(connection);
             });
+
+            services.RemoveAll<IFileStorage>();
+
+            services.AddSingleton<TemporaryStorageDirectory>(
+                _ => new TemporaryStorageDirectory());
+
+            services.AddSingleton<IFileStorage>(provider =>
+            {
+                var directory = provider
+                    .GetRequiredService<TemporaryStorageDirectory>();
+
+                var logger = provider
+                    .GetRequiredService<ILogger<LocalFileStorage>>();
+
+                return new LocalFileStorage(
+                    directory.RootPath,
+                    logger);
+            });
         });
     }
 
@@ -55,5 +75,18 @@ public sealed class TestWebApplicationFactory
             .GetRequiredService<AppDbContext>();
 
         context.Database.Migrate();
+    }
+
+    private sealed class TemporaryStorageDirectory : IDisposable
+    {
+        public string RootPath { get; } = Directory
+            .CreateTempSubdirectory("crypto-cw-api-")
+            .FullName;
+
+        public void Dispose()
+        {
+            if (Directory.Exists(RootPath))
+                Directory.Delete(RootPath, recursive: true);
+        }
     }
 }
