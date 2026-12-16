@@ -10,9 +10,7 @@ public sealed class EncryptedFileHeaderTests
     [InlineData(CipherMode.CFB, PaddingMode.None)]
     [InlineData(CipherMode.OFB, PaddingMode.None)]
     [InlineData(CipherMode.CTR, PaddingMode.None)]
-    public void SerializeParseRoundTrip(
-        CipherMode mode,
-        PaddingMode padding)
+    public void SerializeParseRoundTrip(CipherMode mode, PaddingMode padding)
     {
         var options = new CipherOptions
         {
@@ -22,159 +20,99 @@ public sealed class EncryptedFileHeaderTests
             KeySize = 192
         };
 
-        byte[] iv = mode == CipherMode.ECB
-            ? Array.Empty<byte>()
-            : new byte[16];
+        byte[] iv = mode == CipherMode.ECB ? Array.Empty<byte>() : new byte[16];
+        byte[] salt = new byte[16];
+        var random = new Random(42);
+        random.NextBytes(iv);
+        random.NextBytes(salt);
 
-        new Random(42).NextBytes(iv);
+        var header = new EncryptedFileHeader(options, 123456, iv, salt);
+        byte[] bytes = header.Serialize();
+        Assert.Equal(49, bytes.Length);
 
-        var header = new EncryptedFileHeader(
-            options, 123456, iv);
-
-        byte[] serialized = header.Serialize();
-
-        Assert.Equal(33, serialized.Length);
-
-        var restored =
-            EncryptedFileHeader.Parse(serialized);
-
-        Assert.Equal(
-            options.Algorithm,
-            restored.Options.Algorithm);
-
-        Assert.Equal(
-            options.Mode,
-            restored.Options.Mode);
-
-        Assert.Equal(
-            options.Padding,
-            restored.Options.Padding);
-
-        Assert.Equal(
-            options.KeySize,
-            restored.Options.KeySize);
-
-        Assert.Equal(
-            123456L,
-            restored.OriginalLength);
-
+        var restored = EncryptedFileHeader.Parse(bytes);
+        Assert.Equal(options.Algorithm, restored.Options.Algorithm);
+        Assert.Equal(options.Mode, restored.Options.Mode);
+        Assert.Equal(options.Padding, restored.Options.Padding);
+        Assert.Equal(options.KeySize, restored.Options.KeySize);
+        Assert.Equal(123456L, restored.OriginalLength);
         Assert.Equal(iv, restored.Iv.ToArray());
+        Assert.Equal(salt, restored.Salt.ToArray());
     }
 
     [Fact]
     public void HeaderMatchesExpectedBinaryFormat()
     {
-        var options = new CipherOptions
-        {
-            Algorithm = CipherAlgorithm.RC6,
-            Mode = CipherMode.CBC,
-            Padding = PaddingMode.PKCS7,
-            KeySize = 256
-        };
-
+        byte[] salt = Convert.FromHexString("101112131415161718191A1B1C1D1E1F");
         var header = new EncryptedFileHeader(
-            options, 1024, new byte[16]);
+            new CipherOptions(), 1024, new byte[16], salt);
 
         byte[] expected = Convert.FromHexString(
-            "43524357" +
-            "01" +
-            "01" +
-            "02" +
-            "02" +
-            "20" +
+            "43524357" + "02" + "01" + "02" + "02" + "20" +
             "0000000000000400" +
-            "00000000000000000000000000000000");
+            "00000000000000000000000000000000" +
+            "101112131415161718191A1B1C1D1E1F");
 
         Assert.Equal(expected, header.Serialize());
     }
 
     [Theory]
     [InlineData(0)]
-    [InlineData(32)]
-    [InlineData(34)]
-    public void InvalidHeaderSizeThrowsException(
-        int size)
+    [InlineData(48)]
+    [InlineData(50)]
+    public void InvalidHeaderSizeThrowsException(int size)
     {
         Assert.Throws<InvalidDataException>(
-            () => EncryptedFileHeader.Parse(
-                new byte[size]));
+            () => EncryptedFileHeader.Parse(new byte[size]));
     }
 
     [Theory]
-    [InlineData(0, 0)]    
-    [InlineData(4, 255)]  
-    [InlineData(5, 255)]  
-    [InlineData(6, 255)]  
-    [InlineData(7, 255)]  
-    [InlineData(7, 0)]    
-    [InlineData(8, 15)]   
-    [InlineData(9, 255)]  
-    public void InvalidHeaderFieldThrowsException(
-        int offset,
-        int value)
+    [InlineData(0, 0)]
+    [InlineData(4, 255)]
+    [InlineData(5, 255)]
+    [InlineData(6, 255)]
+    [InlineData(7, 255)]
+    [InlineData(7, 0)]
+    [InlineData(8, 15)]
+    [InlineData(9, 255)]
+    public void InvalidHeaderFieldThrowsException(int offset, int value)
     {
         var header = new EncryptedFileHeader(
-            new CipherOptions(),
-            100,
-            new byte[16]);
+            new CipherOptions(), 100, new byte[16], new byte[16]);
 
         byte[] bytes = header.Serialize();
-
         bytes[offset] = (byte)value;
-
-        Assert.Throws<InvalidDataException>(
-            () => EncryptedFileHeader.Parse(bytes));
+        Assert.Throws<InvalidDataException>(() => EncryptedFileHeader.Parse(bytes));
     }
 
     [Fact]
     public void EcbRejectsNonZeroIvField()
     {
-        var options = new CipherOptions
-        {
-            Mode = CipherMode.ECB
-        };
-
+        var options = new CipherOptions { Mode = CipherMode.ECB };
         var header = new EncryptedFileHeader(
-            options,
-            100,
-            Array.Empty<byte>());
+            options, 100, Array.Empty<byte>(), new byte[16]);
 
         byte[] bytes = header.Serialize();
-
         bytes[17] = 1;
-
-        Assert.Throws<InvalidDataException>(
-            () => EncryptedFileHeader.Parse(bytes));
+        Assert.Throws<InvalidDataException>(() => EncryptedFileHeader.Parse(bytes));
     }
 
     [Fact]
     public void EmptyFileIsSupported()
     {
         var header = new EncryptedFileHeader(
-            new CipherOptions(),
-            0,
-            new byte[16]);
-
-        var restored = EncryptedFileHeader.Parse(
-            header.Serialize());
-
-        Assert.Equal(0L, restored.OriginalLength);
+            new CipherOptions(), 0, new byte[16], new byte[16]);
+        Assert.Equal(0L, EncryptedFileHeader.Parse(header.Serialize()).OriginalLength);
     }
 
     [Fact]
     public void LargeFileSizeIsPreserved()
     {
         const long length = 10L * 1024 * 1024 * 1024;
-
         var header = new EncryptedFileHeader(
-            new CipherOptions(),
-            length,
-            new byte[16]);
+            new CipherOptions(), length, new byte[16], new byte[16]);
 
-        var restored = EncryptedFileHeader.Parse(
-            header.Serialize());
-
-        Assert.Equal(length, restored.OriginalLength);
+        Assert.Equal(length, EncryptedFileHeader.Parse(header.Serialize()).OriginalLength);
     }
 
     [Theory]
@@ -183,38 +121,51 @@ public sealed class EncryptedFileHeaderTests
     [InlineData(256)]
     public void KeySizeIsPreserved(int keySize)
     {
-        var options = new CipherOptions
-        {
-            KeySize = keySize
-        };
-
         var header = new EncryptedFileHeader(
-            options,
-            100,
-            new byte[16]);
+            new CipherOptions { KeySize = keySize }, 100, new byte[16], new byte[16]);
 
-        var restored = EncryptedFileHeader.Parse(
-            header.Serialize());
-
-        Assert.Equal(
-            keySize,
-            restored.Options.KeySize);
+        Assert.Equal(keySize, EncryptedFileHeader.Parse(header.Serialize()).Options.KeySize);
     }
 
     [Fact]
-    public void IvIsCopied()
+    public void IvAndSaltAreCopied()
     {
         byte[] iv = new byte[16];
+        byte[] salt = new byte[16];
+        var header = new EncryptedFileHeader(new CipherOptions(), 100, iv, salt);
+        iv[0] = salt[0] = 255;
 
+        Assert.Equal((byte)0, header.Iv.Span[0]);
+        Assert.Equal((byte)0, header.Salt.Span[0]);
+    }
+
+    [Fact]
+    public void InvalidSaltLengthIsRejected()
+    {
+        Assert.Throws<ArgumentException>(() => new EncryptedFileHeader(
+            new CipherOptions(), 100, new byte[16], new byte[15]));
+    }
+
+    [Fact]
+    public void VersionOneIsRejected()
+    {
         var header = new EncryptedFileHeader(
-            new CipherOptions(),
-            100,
-            iv);
+            new CipherOptions(), 100, new byte[16], new byte[16]);
 
-        iv[0] = 255;
+        byte[] bytes = header.Serialize();
+        bytes[4] = 1;
+        Assert.Throws<InvalidDataException>(() => EncryptedFileHeader.Parse(bytes));
+    }
 
-        Assert.Equal(
-            (byte)0,
-            header.Iv.Span[0]);
+    [Fact]
+    public void ContainerLengthOverflowIsRejected()
+    {
+        var options = new CipherOptions
+        {
+            Mode = CipherMode.CTR, Padding = PaddingMode.None
+        };
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => new EncryptedFileHeader(
+            options, long.MaxValue, new byte[16], new byte[16]));
     }
 }

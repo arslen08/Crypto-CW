@@ -480,3 +480,9 @@ $RECYCLE.BIN/
 
 # Vim temporary swap files
 *.swp
+
+# SQLite
+/Server/crypto.db
+/Server/crypto.db-shm
+/Server/crypto.db-wal
+/Server/crypto.db-journal
