@@ -8,8 +8,8 @@ namespace Server.Authentication;
 public sealed class AuthService : IAuthService
 {
     private const int MaxLoginLength = 64;
-    private const int MinPasswordLength = 15;
-    private const int MaxPasswordLength = 128;
+    private const int MinPasswordLength = 8;
+    private const int MaxPasswordLength = 24;
     private const int SessionLifetimeHours = 1;
 
     private const int SqliteUniqueConstraint = 2067;
