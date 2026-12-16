@@ -1,0 +1,545 @@
+using System.Security.Cryptography;
+using Cryptography.Interfaces;
+
+namespace Cryptography.Common;
+
+public static class CipherContext
+{
+    private const int BufferSize = 64 * 1024;
+
+    public static async Task EncryptAsync(
+        Stream input,
+        Stream output,
+        CipherOptions options,
+        ReadOnlyMemory<byte> key,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateStreams(input, output);
+
+        ValidateSeekableInput(input);
+
+        ArgumentNullException.ThrowIfNull(options);
+
+        options.ValidateKey(key.Span);
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        long originalLength =
+            input.Length - input.Position;
+
+        long ciphertextLength =
+            GetCiphertextLength(originalLength, options);
+
+        if (ciphertextLength >
+            long.MaxValue - EncryptedFileHeader.Size)
+        {
+            throw new ArgumentException(
+                "Слишком большой размер файла.",
+                nameof(input));
+        }
+
+        byte[] iv = options.Mode == CipherMode.ECB
+            ? Array.Empty<byte>()
+            : RandomNumberGenerator.GetBytes(
+                EncryptedFileHeader.IvSize);
+
+        if (options.Mode == CipherMode.CTR)
+        {
+            iv[0] &= 0x7F;
+        }
+
+        var header = new EncryptedFileHeader(
+            options,
+            originalLength,
+            iv);
+
+        byte[] headerBytes = header.Serialize();
+
+        await output.WriteAsync(
+            headerBytes.AsMemory(),
+            cancellationToken);
+
+        await EncryptPayloadAsync(
+            input,
+            output,
+            options,
+            key,
+            iv,
+            originalLength,
+            cancellationToken);
+
+        if (input.Position != input.Length)
+        {
+            throw new IOException(
+                "Размер исходных данных изменился " +
+                "во время шифрования.");
+        }
+    }
+
+    public static async Task DecryptAsync(
+        Stream input,
+        Stream output,
+        ReadOnlyMemory<byte> key,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateStreams(input, output);
+
+        ValidateSeekableInput(input);
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        EncryptedFileHeader header =
+            await ReadHeaderAsync(
+                input,
+                cancellationToken);
+
+        header.Options.ValidateKey(key.Span);
+
+        await DecryptPayloadAsync(
+            input,
+            output,
+            header.Options,
+            key,
+            header.Iv,
+            header.OriginalLength,
+            cancellationToken);
+
+        if (input.Position != input.Length)
+        {
+            throw new InvalidDataException(
+                "Некорректный размер зашифрованного файла.");
+        }
+    }
+
+    public static async Task<CipherOptions> ReadOptionsAsync(
+        Stream input,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+
+        ValidateSeekableInput(input);
+
+        long originalPosition = input.Position;
+
+        try
+        {
+            EncryptedFileHeader header =
+                await ReadHeaderAsync(
+                    input,
+                    cancellationToken);
+
+            return header.Options;
+        }
+        finally
+        {
+            input.Position = originalPosition;
+        }
+    }
+
+    internal static long GetCiphertextLength(
+        long originalLength,
+        CipherOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        options.Validate();
+
+        ISymmetricCipher cipher =
+            CipherFactory.Create(options.Algorithm);
+
+        IPadding? padding =
+            PaddingFactory.Create(options.Padding);
+
+        return CalculateCiphertextLength(
+            originalLength,
+            cipher.BlockSize,
+            padding);
+    }
+
+    internal static Task EncryptPayloadAsync(
+        Stream input,
+        Stream output,
+        CipherOptions options,
+        ReadOnlyMemory<byte> key,
+        ReadOnlyMemory<byte> iv,
+        long originalLength,
+        CancellationToken cancellationToken = default)
+    {
+        return TransformPayloadAsync(
+            input,
+            output,
+            options,
+            key,
+            iv,
+            originalLength,
+            encrypting: true,
+            cancellationToken);
+    }
+
+    internal static Task DecryptPayloadAsync(
+        Stream input,
+        Stream output,
+        CipherOptions options,
+        ReadOnlyMemory<byte> key,
+        ReadOnlyMemory<byte> iv,
+        long originalLength,
+        CancellationToken cancellationToken = default)
+    {
+        return TransformPayloadAsync(
+            input,
+            output,
+            options,
+            key,
+            iv,
+            originalLength,
+            encrypting: false,
+            cancellationToken);
+    }
+
+
+    private static async Task TransformPayloadAsync(
+        Stream input,
+        Stream output,
+        CipherOptions options,
+        ReadOnlyMemory<byte> key,
+        ReadOnlyMemory<byte> iv,
+        long originalLength,
+        bool encrypting,
+        CancellationToken cancellationToken)
+    {
+        ValidateStreams(input, output);
+
+        ArgumentNullException.ThrowIfNull(options);
+
+        options.ValidateKey(key.Span);
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        ISymmetricCipher cipher =
+            CipherFactory.Create(options.Algorithm);
+
+        IPadding? padding =
+            PaddingFactory.Create(options.Padding);
+
+        int blockSize = cipher.BlockSize;
+
+        CalculateCiphertextLength(
+            originalLength,
+            blockSize,
+            padding);
+
+        cipher.SetKey(key.Span);
+
+        ICipherMode mode = ModeFactory.Create(
+            options.Mode,
+            cipher,
+            iv.Span,
+            encrypting);
+
+        int tailLength =
+            (int)(originalLength % blockSize);
+
+        long fullLength =
+            originalLength - tailLength;
+
+        int alignedBufferSize =
+            BufferSize - BufferSize % blockSize;
+
+        byte[] buffer = new byte[alignedBufferSize];
+
+        try
+        {
+            await TransformFullBlocksAsync(
+                input,
+                output,
+                mode,
+                buffer,
+                fullLength,
+                cancellationToken);
+
+            bool paddedTail = padding is not null &&
+                (tailLength != 0 ||
+                 padding.AddsBlockWhenAligned);
+
+            if (!paddedTail && tailLength == 0)
+            {
+                return;
+            }
+
+            if (encrypting)
+            {
+                await EncryptTailAsync(
+                    input,
+                    output,
+                    mode,
+                    padding,
+                    buffer,
+                    tailLength,
+                    cancellationToken);
+            }
+            else
+            {
+                await DecryptTailAsync(
+                    input,
+                    output,
+                    mode,
+                    padding,
+                    buffer,
+                    tailLength,
+                    cancellationToken);
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(buffer);
+        }
+    }
+
+    private static async Task TransformFullBlocksAsync(
+        Stream input,
+        Stream output,
+        ICipherMode mode,
+        byte[] buffer,
+        long remaining,
+        CancellationToken cancellationToken)
+    {
+        int blockSize = mode.BlockSize;
+
+        while (remaining > 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            int count = (int)Math.Min(
+                remaining,
+                buffer.Length);
+
+            await input.ReadExactlyAsync(
+                buffer.AsMemory(0, count),
+                cancellationToken);
+
+            for (int offset = 0;
+                 offset < count;
+                 offset += blockSize)
+            {
+                mode.TransformBlock(
+                    buffer.AsSpan(offset, blockSize),
+                    buffer.AsSpan(offset, blockSize));
+            }
+
+            await output.WriteAsync(
+                buffer.AsMemory(0, count),
+                cancellationToken);
+
+            remaining -= count;
+        }
+    }
+
+
+    private static async Task EncryptTailAsync(
+        Stream input,
+        Stream output,
+        ICipherMode mode,
+        IPadding? padding,
+        byte[] buffer,
+        int tailLength,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (tailLength > 0)
+        {
+            await input.ReadExactlyAsync(
+                buffer.AsMemory(0, tailLength),
+                cancellationToken);
+        }
+
+        int length = tailLength;
+
+        if (padding is not null)
+        {
+            length = padding.Pad(
+                buffer.AsSpan(0, tailLength),
+                buffer.AsSpan(0, mode.BlockSize));
+        }
+
+        if (length == 0)
+        {
+            return;
+        }
+
+        mode.TransformBlock(
+            buffer.AsSpan(0, length),
+            buffer.AsSpan(0, length));
+
+        await output.WriteAsync(
+            buffer.AsMemory(0, length),
+            cancellationToken);
+    }
+
+    private static async Task DecryptTailAsync(
+        Stream input,
+        Stream output,
+        ICipherMode mode,
+        IPadding? padding,
+        byte[] buffer,
+        int tailLength,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        int length = padding is null
+            ? tailLength
+            : mode.BlockSize;
+
+        await input.ReadExactlyAsync(
+            buffer.AsMemory(0, length),
+            cancellationToken);
+
+        mode.TransformBlock(
+            buffer.AsSpan(0, length),
+            buffer.AsSpan(0, length));
+
+        int usefulLength = padding is null
+            ? tailLength
+            : padding.Unpad(
+                buffer.AsSpan(0, length),
+                tailLength);
+
+        if (usefulLength > 0)
+        {
+            await output.WriteAsync(
+                buffer.AsMemory(0, usefulLength),
+                cancellationToken);
+        }
+    }
+
+
+    private static async Task<EncryptedFileHeader> ReadHeaderAsync(
+        Stream input,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        long availableLength =
+            input.Length - input.Position;
+
+        if (availableLength < EncryptedFileHeader.Size)
+        {
+            throw new InvalidDataException(
+                "Файл не содержит полного заголовка.");
+        }
+
+        byte[] headerBytes =
+            new byte[EncryptedFileHeader.Size];
+
+        await input.ReadExactlyAsync(
+            headerBytes.AsMemory(),
+            cancellationToken);
+
+        EncryptedFileHeader header =
+            EncryptedFileHeader.Parse(headerBytes);
+
+        long expectedCiphertextLength =
+            GetCiphertextLength(
+                header.OriginalLength,
+                header.Options);
+
+        long actualCiphertextLength =
+            input.Length - input.Position;
+
+        if (actualCiphertextLength !=
+            expectedCiphertextLength)
+        {
+            throw new InvalidDataException(
+                "Размер шифртекста не соответствует " +
+                "параметрам заголовка.");
+        }
+
+        return header;
+    }
+
+
+    private static long CalculateCiphertextLength(
+        long originalLength,
+        int blockSize,
+        IPadding? padding)
+    {
+        if (originalLength < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(originalLength));
+        }
+
+        if (padding is null)
+        {
+            return originalLength;
+        }
+
+        long remainder =
+            originalLength % blockSize;
+
+        if (remainder == 0 &&
+            !padding.AddsBlockWhenAligned)
+        {
+            return originalLength;
+        }
+
+        return checked(
+            originalLength + blockSize - remainder);
+    }
+
+    private static void ValidateStreams(
+        Stream input,
+        Stream output)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(output);
+
+        if (!input.CanRead)
+        {
+            throw new ArgumentException(
+                "Входной поток недоступен для чтения.",
+                nameof(input));
+        }
+
+        if (!output.CanWrite)
+        {
+            throw new ArgumentException(
+                "Выходной поток недоступен для записи.",
+                nameof(output));
+        }
+
+        if (ReferenceEquals(input, output))
+        {
+            throw new ArgumentException(
+                "Входной и выходной потоки " +
+                "должны быть различными.");
+        }
+    }
+
+    private static void ValidateSeekableInput(
+        Stream input)
+    {
+        if (!input.CanRead)
+        {
+            throw new ArgumentException(
+                "Входной поток недоступен для чтения.",
+                nameof(input));
+        }
+
+        if (!input.CanSeek)
+        {
+            throw new ArgumentException(
+                "Входной поток должен поддерживать " +
+                "позиционирование.",
+                nameof(input));
+        }
+
+        if (input.Position > input.Length)
+        {
+            throw new ArgumentException(
+                "Некорректная позиция входного потока.",
+                nameof(input));
+        }
+    }
+}
