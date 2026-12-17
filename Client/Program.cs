@@ -1,5 +1,6 @@
 ﻿using Client.Api;
 using Client.Authentication;
+using Client.Services;
 using Client.UI;
 
 string serverUrl = args.Length > 0
@@ -43,7 +44,8 @@ Console.CancelKeyPress += cancelHandler;
 
 var api = new ApiClient(httpClient);
 var session = new ClientSession();
-var menu = new ConsoleMenu(api, session);
+var fileTransfer = new FileTransferService(api);
+var menu = new ConsoleMenu(api, session, fileTransfer);
 
 try
 {
